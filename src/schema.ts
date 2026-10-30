@@ -14,6 +14,7 @@ export const TABLES: readonly { name: string; create: string }[] = [
     token_hash TEXT PRIMARY KEY, device_id TEXT NOT NULL, expires_at INTEGER NOT NULL)` },
   { name: "pair_tickets", create: `CREATE TABLE IF NOT EXISTS pair_tickets (
     ticket_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0)` },
+  { name: "device_usage", create: "CREATE TABLE IF NOT EXISTS device_usage (id TEXT PRIMARY KEY, bytes INTEGER NOT NULL)" },
   { name: "pair_requests", create: `CREATE TABLE IF NOT EXISTS pair_requests (
     id TEXT PRIMARY KEY, client_id TEXT NOT NULL, pubkey TEXT NOT NULL, name TEXT NOT NULL,
     status TEXT NOT NULL, approval TEXT, expires_at INTEGER NOT NULL, ticket_hash TEXT NOT NULL DEFAULT '')` },

@@ -6,15 +6,16 @@
 
 防滥用：
 - 中转站不往外连接任何地址，只在同一空间里已登记的设备之间转发端到端加密的数据，当不了代理。
-- 每个 IP 每小时最多新建 5 个空间、每分钟最多 120 次请求（nginx 转来的 `X-Real-IP`，需要 `TRUST_PROXY=1`）。
-- 每个空间每天最多转发 2 GiB，最多 32 台设备；手机 30 天没上线，空间自动清除（设备可以重新配对）。
+- 每个 IP 每小时最多新建 5 个空间、每分钟最多 120 次请求、每天最多转发 5 GiB（所有空间合计，双向；`/etc/default/ash-relay` 里 `IP_BYTES_PER_DAY=` 可改）。地址取 nginx 转来的 `X-Real-IP`，需要 `TRUST_PROXY=1`。
+- 每个空间最多 32 台设备；手机 30 天没上线，空间自动清除（设备可以重新配对）。
+- 手机能看自己空间今天的用量（总量、每台设备、每个地址的额度），看不到别人的。
 
 管理（只在服务器本机，nginx 不转发 `/admin/`）：在 `/opt/ash-relay/.dev.vars` 加一行 `ADMIN_TOKEN=…`（`openssl rand -base64 32`），然后：
 
 ```sh
 ash-relay-admin spaces            # 所有空间：设备数、最后在线、今天流量
 ash-relay-admin space <设备号>     # 一个空间的设备和在线情况
-ash-relay-admin ips               # 最近一小时最忙的地址、已封禁的地址
+ash-relay-admin ips               # 最近一小时最忙的地址、今天流量最多的地址、已封禁的地址
 ash-relay-admin ban --ip <ip>     # 或 --space <设备号>；unban 同理
 ash-relay-admin purge <设备号>     # 清除一个空间
 ```

@@ -14,7 +14,8 @@ const config :Workerd.Config = (
         (name = "BOOTSTRAP_SECRET", fromEnvironment = "BOOTSTRAP_SECRET"),
         (name = "RESET_EPOCH", fromEnvironment = "RESET_EPOCH"),
         (name = "ADMIN_TOKEN", fromEnvironment = "ADMIN_TOKEN"),
-        (name = "TRUST_PROXY", fromEnvironment = "TRUST_PROXY")
+        (name = "TRUST_PROXY", fromEnvironment = "TRUST_PROXY"),
+        (name = "IP_BYTES_PER_DAY", fromEnvironment = "IP_BYTES_PER_DAY")
       ],
       durableObjectNamespaces = [
         (className = "GatewayHub", uniqueKey = "ash-gateway-GatewayHub", enableSql = true),

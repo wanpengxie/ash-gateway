@@ -47,6 +47,7 @@ switch (cmd) {
     const r = await call("GET", "/admin/ips");
     console.log(`limits: ${JSON.stringify(r.limits)}`);
     for (const h of r.last_hour) console.log(`  ${h.ip}  ${h.kind}  ${h.hits}`);
+    if (r.today?.length) console.log("today:"); for (const d of r.today ?? []) console.log(`  ${d.ip}  ${mb(d.bytes)}`);
     if (r.banned.length) console.log("banned:"); for (const b of r.banned) console.log(`  ${b.ip}  ${when(b.at)}  ${b.note}`);
     break;
   }

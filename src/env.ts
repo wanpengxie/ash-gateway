@@ -13,4 +13,6 @@ export interface Env {
   ADMIN_TOKEN?: string;
   /** "1" when a local reverse proxy (nginx) sets X-Real-IP; otherwise only CF-Connecting-IP is trusted. */
   TRUST_PROXY?: string;
+  /** Overrides the per-address daily relay budget in bytes (default 5 GiB). */
+  IP_BYTES_PER_DAY?: string;
 }

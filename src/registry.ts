@@ -6,8 +6,17 @@ import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./env";
 import { json } from "./http";
 
-/** Per-IP budgets in a sliding hour / minute. Creating a space is rare; ordinary API calls are frequent. */
-export const IP_LIMITS = { claimPerHour: 5, requestsPerMinute: 120 } as const;
+/**
+ * Per-IP budgets: new spaces an hour, API requests a minute, and relayed bytes a day (both directions, every space the
+ * address uses together).
+ */
+export const IP_LIMITS = { claimPerHour: 5, requestsPerMinute: 120, bytesPerDay: 5 * 1024 ** 3 } as const;
+
+/** The per-address daily relay budget: IP_BYTES_PER_DAY when set, else the default. */
+export function ipBytesPerDay(env: Env): number {
+  const n = Number(env.IP_BYTES_PER_DAY);
+  return Number.isSafeInteger(n) && n > 0 ? n : IP_LIMITS.bytesPerDay;
+}
 
 export interface SpaceRow {
   id: string; created_at: number; last_seen: number; devices: number; day: string; bytes_day: number;
@@ -21,6 +30,7 @@ const TABLES = [
   "CREATE TABLE IF NOT EXISTS hits (ip TEXT NOT NULL, kind TEXT NOT NULL, at INTEGER NOT NULL)",
   "CREATE INDEX IF NOT EXISTS hits_ip ON hits(ip, kind, at)",
   "CREATE TABLE IF NOT EXISTS banned_ips (ip TEXT PRIMARY KEY, at INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '')",
+  "CREATE TABLE IF NOT EXISTS traffic (ip TEXT NOT NULL, day TEXT NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY (ip, day))",
 ];
 
 export class Registry extends DurableObject<Env> {
@@ -43,6 +53,15 @@ export class Registry extends DurableObject<Env> {
     if (used >= budget) return "rate_limited";
     this.sql.exec("INSERT INTO hits (ip, kind, at) VALUES (?, ?, ?)", ip, kind, now);
     return null;
+  }
+
+  /** Adds relayed bytes for an address today; returns how many it has used and whether it is over its daily budget. */
+  traffic(ip: string, bytes: number, now = Date.now()): { used: number; over: boolean } {
+    const day = new Date(now).toISOString().slice(0, 10);
+    this.sql.exec("DELETE FROM traffic WHERE day < ?", new Date(now - 7 * 86_400_000).toISOString().slice(0, 10));
+    this.sql.exec("INSERT INTO traffic (ip, day, bytes) VALUES (?, ?, ?) ON CONFLICT(ip, day) DO UPDATE SET bytes = bytes + excluded.bytes", ip, day, bytes);
+    const used = this.sql.exec<{ bytes: number }>("SELECT bytes FROM traffic WHERE ip = ? AND day = ?", ip, day).one().bytes;
+    return { used, over: used >= ipBytesPerDay(this.env) };
   }
 
   private space(id: string): SpaceRow | null {
@@ -80,7 +99,8 @@ export class Registry extends DurableObject<Env> {
       case "GET /admin/ips": {
         const busy = this.sql.exec("SELECT ip, kind, COUNT(*) AS hits FROM hits GROUP BY ip, kind ORDER BY hits DESC LIMIT 50").toArray();
         const banned = this.sql.exec("SELECT * FROM banned_ips ORDER BY at DESC").toArray();
-        return json(200, { last_hour: busy, banned, limits: IP_LIMITS });
+        const today = this.sql.exec("SELECT ip, bytes FROM traffic WHERE day = ? ORDER BY bytes DESC LIMIT 50", new Date().toISOString().slice(0, 10)).toArray();
+        return json(200, { last_hour: busy, today, banned, limits: { ...IP_LIMITS, bytesPerDay: ipBytesPerDay(this.env) } });
       }
       case "POST /admin/ban": {
         if (body.ip) this.sql.exec("INSERT INTO banned_ips (ip, at, note) VALUES (?, ?, ?) ON CONFLICT(ip) DO NOTHING", body.ip, Date.now(), body.note ?? "");

@@ -36,14 +36,16 @@ import {
 import { DeviceTunnels } from "./device-tunnels";
 import { ensureSchema } from "./schema";
 import { pairPendingEntry, pairRequestFrame } from "./pairing";
+import { ipBytesPerDay } from "./registry";
 
 export const GATEWAY_VERSION = "0.8.0";
 
 const DAY_MS = 24 * 3_600_000;
 /** A public space whose phone has not been seen for this long is wiped (its devices can pair again later). */
 const INACTIVE_MS = 30 * DAY_MS;
-/** What one public space may relay in a day, both directions together. */
-export const SPACE_BYTES_PER_DAY = 2 * 1024 ** 3;
+/** Relayed bytes are told to the registry (per address, per day) in pieces of about this size, or this often. */
+const FLUSH_BYTES = 1024 * 1024;
+const FLUSH_MS = 60_000;
 /** How often a public space tells the registry its counts. */
 const REPORT_MS = 10 * 60_000;
 
@@ -56,6 +58,8 @@ interface Attachment {
   origin: string;
   /** When the socket was accepted (liveness before its first keepalive). */
   since?: number;
+  /** The address it connected from (public relay: per-IP daily traffic). */
+  ip?: string;
 }
 
 interface DeviceRow {
@@ -366,7 +370,7 @@ export class GatewayHub extends DurableObject<Env> {
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
     this.ctx.acceptWebSocket(server, [`dev:${dev.id}`, `role:${dev.role}`]);
-    server.serializeAttachment({ id: dev.id, role: dev.role, origin, since: Date.now() } satisfies Attachment);
+    server.serializeAttachment({ id: dev.id, role: dev.role, origin, since: Date.now(), ip: request.headers.get("x-ash-ip") ?? "" } satisfies Attachment);
     const owner = this.owner();
     server.send(
       JSON.stringify({
@@ -405,7 +409,7 @@ export class GatewayHub extends DurableObject<Env> {
     const bigFrames = me.role === "owner" || this.canExpose(me.id);
     const limit = bigFrames ? LIMITS.maxTunnelFrameBytes : LIMITS.maxFrameBytes;
     if (message.length > limit) return this.reply(ws, { t: "gw", op: "error", code: "frame_too_large" });
-    if (!this.count(me, message.length)) return this.reply(ws, { t: "gw", op: "error", code: "quota_exceeded", message: "this space used its relay budget for today" });
+    if (!this.count(me, message.length)) return this.reply(ws, { t: "gw", op: "error", code: "quota_exceeded", message: "this address used its relay budget for today" });
     let frame: Record<string, unknown>;
     try {
       frame = JSON.parse(message);
@@ -599,6 +603,8 @@ export class GatewayHub extends DurableObject<Env> {
         for (const s of this.ctx.getWebSockets(`dev:${clientId}`)) s.close(4003, "revoked");
         return this.reply(ws, { t: "gw", op: "device.revoke.ok", ref, client_id: clientId });
       }
+      case "space.usage":
+        return this.reply(ws, { t: "gw", op: "space.usage.ok", ref, ...this.usage() });
       case "device.list": {
         const online = new Set(this.onlineClients());
         const rows = this.sql.exec<DeviceRow>("SELECT * FROM devices WHERE role = 'client' ORDER BY created_at").toArray();
@@ -631,18 +637,49 @@ export class GatewayHub extends DurableObject<Env> {
 
   private today(now = Date.now()): string { return new Date(now).toISOString().slice(0, 10); }
 
-  /** Counts a relayed frame against the space's daily budget; false when the budget is spent. Single-owner: no budget. */
+  /** Today's relayed bytes per address not yet told to the registry, and the addresses over their budget. */
+  private pending = new Map<string, number>();
+  private over = new Set<string>();
+  private flushedAt = 0;
+
+  /**
+   * Counts a relayed frame: for the space (today, and per device, for the owner's usage view) and for the sender's
+   * address against its daily budget. False when that address is over budget. A single-owner relay counts nothing.
+   */
   private count(me: Attachment, bytes: number): boolean {
-    const space = this.meta("space");
-    if (space === null) return true;
+    if (this.meta("space") === null) return true;
+    const ip = me.ip ?? "";
+    if (ip && this.over.has(ip)) return false;
     const now = Date.now(), day = this.today(now);
     const used = this.meta("day") === day ? Number(this.meta("bytes_day") ?? "0") : 0;
-    if (used + bytes > SPACE_BYTES_PER_DAY) return false;
+    if (this.meta("day") !== day) this.sql.exec("DELETE FROM device_usage");
     this.setMeta("day", day);
     this.setMeta("bytes_day", String(used + bytes));
+    this.sql.exec("INSERT INTO device_usage (id, bytes) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET bytes = bytes + excluded.bytes", me.id, bytes);
     if (me.role === "owner") this.setMeta("last_seen", String(now));
+    if (ip) {
+      this.pending.set(ip, (this.pending.get(ip) ?? 0) + bytes);
+      if (this.pending.get(ip)! >= Math.min(FLUSH_BYTES, ipBytesPerDay(this.env) / 8) || now - this.flushedAt >= FLUSH_MS) this.flush(now);
+    }
     if (now - Number(this.meta("last_report") ?? "0") >= REPORT_MS) this.report(now);
     return true;
+  }
+
+  private flush(now: number): void {
+    const registry = this.registry();
+    this.flushedAt = now;
+    if (!registry) return;
+    for (const [ip, bytes] of this.pending) {
+      this.pending.delete(ip);
+      void registry.traffic(ip, bytes).then((r) => { if (r.over) this.over.add(ip); else this.over.delete(ip); }, () => {});
+    }
+  }
+
+  /** The owner's view of its own space today: total, per device, and the per-address budget. */
+  private usage(): Record<string, unknown> {
+    const day = this.today(), current = this.meta("day") === day;
+    const devices = current ? this.sql.exec<{ id: string; bytes: number }>("SELECT id, bytes FROM device_usage ORDER BY bytes DESC").toArray() : [];
+    return { day, bytes_day: current ? Number(this.meta("bytes_day") ?? "0") : 0, devices, ip_bytes_per_day: ipBytesPerDay(this.env), at: Date.now() };
   }
 
   private report(now = Date.now()): void {
@@ -680,7 +717,7 @@ export class GatewayHub extends DurableObject<Env> {
     const rows = this.sql.exec<DeviceRow>("SELECT * FROM devices ORDER BY created_at").toArray();
     return json(200, {
       space: this.meta("space"), claimed_at: Number(this.meta("claimed_at") ?? "0"), last_seen: Number(this.meta("last_seen") ?? "0"),
-      day: this.meta("day"), bytes_day: Number(this.meta("bytes_day") ?? "0"), budget: SPACE_BYTES_PER_DAY,
+      day: this.meta("day"), bytes_day: Number(this.meta("bytes_day") ?? "0"), budget: ipBytesPerDay(this.env),
       devices: rows.map((d) => ({ id: d.id, role: d.role, name: d.name, revoked: Boolean(d.revoked), online: online.has(d.id), created_at: d.created_at })),
     });
   }

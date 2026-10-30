@@ -17,7 +17,7 @@ async function freePort(): Promise<number> {
   return new Promise((ok) => { const s = createServer(); s.listen(0, "127.0.0.1", () => { const p = (s.address() as { port: number }).port; s.close(() => ok(p)); }); });
 }
 
-async function relay(t: { after(fn: () => void): void }) {
+async function relay(t: { after(fn: () => void): void }, extra = "") {
   const dir = mkdtempSync(join(tmpdir(), "ash-public-relay-"));
   await buildBundle(dir);
   const port = await freePort();
@@ -31,7 +31,7 @@ const config :Workerd.Config = (
         (name = "HUB", durableObjectNamespace = "GatewayHub"),
         (name = "REGISTRY", durableObjectNamespace = "Registry"),
         (name = "ADMIN_TOKEN", text = "${ADMIN}"),
-        (name = "TRUST_PROXY", text = "1")
+        (name = "TRUST_PROXY", text = "1")${extra}
       ],
       durableObjectNamespaces = [
         (className = "GatewayHub", uniqueKey = "t-GatewayHub", enableSql = true),
@@ -132,4 +132,31 @@ test("one address may create only a few spaces an hour, and a banned address get
   assert.equal(await challenge("198.51.100.8"), 200);
   await fetch(`${base}/admin/ban`, { method: "POST", headers: { authorization: `Bearer ${ADMIN}` }, body: JSON.stringify({ ip: "198.51.100.8" }) });
   assert.equal(await challenge("198.51.100.8"), 403);
+});
+
+test("an address over its daily relay budget is stopped, and the owner sees its space's usage", { timeout: 60_000 }, async (t) => {
+  const base = await relay(t, `,\n        (name = "IP_BYTES_PER_DAY", text = "20000")`);
+  // ws (a dev dependency through wrangler) lets the test set the address header; it ships no types.
+  const WebSocket = ((await import(["ws"][0]!)) as { default: any }).default;
+  const phoneKey = await DeviceKey.generate();
+  const phone = new GatewayClient(GatewayClient.spaceUrl(base, phoneKey.id), phoneKey);
+  await phone.claimSpace();
+  const session = await phone.authenticate();
+  // A raw socket so the test can say which address it comes from (nginx would set X-Real-IP).
+  const ws = new WebSocket(`${GatewayClient.spaceUrl(base, phoneKey.id).replace(/^http/, "ws")}/v1/ws`, ["ash.v1", `ash.bearer.${session.token}`], { headers: { "x-real-ip": "203.0.113.9" } });
+  const frames: Record<string, unknown>[] = [];
+  ws.on("message", (m: unknown) => frames.push(JSON.parse(String(m))));
+  await new Promise((ok) => ws.on("open", ok));
+  const pad = "x".repeat(4000);
+  for (let i = 0; i < 12; i++) { ws.send(JSON.stringify({ t: "gw", op: "presence", id: `p${i}`, pad })); await new Promise((r) => setTimeout(r, 150)); }
+  for (let i = 0; i < 50 && !frames.some((f) => f.code === "quota_exceeded"); i++) await new Promise((r) => setTimeout(r, 100));
+  assert.ok(frames.some((f) => f.code === "quota_exceeded"), "the address is stopped once over its budget");
+  ws.close();
+  // The owner's own view of its space (another address, so it is not stopped).
+  const conn = await phone.connect(await phone.authenticate());
+  const usage = await conn.request({ op: "space.usage" });
+  assert.ok(Number(usage.bytes_day) >= 20000);
+  assert.equal(usage.ip_bytes_per_day, 20000);
+  assert.deepEqual((usage.devices as { id: string }[]).map((d) => d.id), [phoneKey.id]);
+  conn.close();
 });
