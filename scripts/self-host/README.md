@@ -1,5 +1,28 @@
 # 在自己的服务器上跑中转站
 
+## 公共中转站（0.8.0 起）
+
+一台中转站可以给很多人用：每台主人手机在 `https://<地址>/s/<它的设备号>` 有自己的空间，设备号由手机硬件密钥的公钥算出，所以**只有那台手机能认领它的空间**，不需要任何认领密钥。电脑（和别的手机）配对时拿到的地址就是这个空间地址。
+
+防滥用：
+- 中转站不往外连接任何地址，只在同一空间里已登记的设备之间转发端到端加密的数据，当不了代理。
+- 每个 IP 每小时最多新建 5 个空间、每分钟最多 120 次请求（nginx 转来的 `X-Real-IP`，需要 `TRUST_PROXY=1`）。
+- 每个空间每天最多转发 2 GiB，最多 32 台设备；手机 30 天没上线，空间自动清除（设备可以重新配对）。
+
+管理（只在服务器本机，nginx 不转发 `/admin/`）：在 `/opt/ash-relay/.dev.vars` 加一行 `ADMIN_TOKEN=…`（`openssl rand -base64 32`），然后：
+
+```sh
+ash-relay-admin spaces            # 所有空间：设备数、最后在线、今天流量
+ash-relay-admin space <设备号>     # 一个空间的设备和在线情况
+ash-relay-admin ips               # 最近一小时最忙的地址、已封禁的地址
+ash-relay-admin ban --ip <ip>     # 或 --space <设备号>；unban 同理
+ash-relay-admin purge <设备号>     # 清除一个空间
+```
+
+只看得到数量和设备名，看不到任何内容。`.dev.vars` 里保留 `BOOTSTRAP_SECRET` 时，旧的单主人空间 `/v1/` 继续可用；去掉它就是纯公共中转站。
+
+## 单主人中转站
+
 中转站也可以不放在 Cloudflare，而是跑在你自己的一台 Linux 服务器上：直接用一个 `workerd` 进程运行已构建模块（不运行 Wrangler、watch、ProxyWorker 或 esbuild），前面放 nginx 做 TLS。只有一个公网 IP、没有域名也行。
 
 这里的文件：
@@ -8,7 +31,8 @@
 |---|---|---|
 | `ash-relay.service` | `/etc/systemd/system/` | 中转站服务（workerd，只听 127.0.0.1:8787） |
 | `ash-relay.default` | `/etc/default/ash-relay` | `ASH_RELAY_PUBLIC`：客户端连的地址（IP 或主机名） |
-| `nginx-ash-relay.conf` | `/etc/nginx/conf.d/` | 443：TLS，只放行 `/v1/`，别的路径一律 404 |
+| `nginx-ash-relay.conf` | `/etc/nginx/conf.d/` | 443：TLS，只放行 `/v1/` 和 `/s/`，别的路径一律 404 |
+| `ash-relay-admin` | `/usr/local/bin/`（升级时自动装） | 本机管理命令（公共中转站） |
 | `nginx-ash-port80.conf` | `/etc/nginx/conf.d/` | 80：只给证书验证用（certbot webroot） |
 | `certbot-ash.service` / `.timer` | `/etc/systemd/system/` | 证书自动续期，每天两次 |
 | `workerd.capnp` | 每个 release 目录 | 单进程运行配置，沿用旧 DO 命名空间和持久化目录 |

@@ -10,11 +10,15 @@ const config :Workerd.Config = (
       compatibilityDate = "2026-09-01",
       bindings = [
         (name = "HUB", durableObjectNamespace = "GatewayHub"),
+        (name = "REGISTRY", durableObjectNamespace = "Registry"),
         (name = "BOOTSTRAP_SECRET", fromEnvironment = "BOOTSTRAP_SECRET"),
-        (name = "RESET_EPOCH", fromEnvironment = "RESET_EPOCH")
+        (name = "RESET_EPOCH", fromEnvironment = "RESET_EPOCH"),
+        (name = "ADMIN_TOKEN", fromEnvironment = "ADMIN_TOKEN"),
+        (name = "TRUST_PROXY", fromEnvironment = "TRUST_PROXY")
       ],
       durableObjectNamespaces = [
-        (className = "GatewayHub", uniqueKey = "ash-gateway-GatewayHub", enableSql = true)
+        (className = "GatewayHub", uniqueKey = "ash-gateway-GatewayHub", enableSql = true),
+        (className = "Registry", uniqueKey = "ash-gateway-Registry", enableSql = true)
       ],
       durableObjectStorage = (localDisk = "storage")
     )),

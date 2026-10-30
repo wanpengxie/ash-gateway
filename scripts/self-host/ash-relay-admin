@@ -1,0 +1,62 @@
+#!/usr/bin/env node
+// The operator's console for a public ash relay. Runs on the relay machine itself and talks to workerd on
+// 127.0.0.1 (nginx never forwards /admin/). Shows counts and bans, never content.
+//
+//   ash-relay-admin spaces                 every space: devices, last seen, today's traffic
+//   ash-relay-admin space <id>             one space: its devices and who is online
+//   ash-relay-admin ips                    busiest addresses in the last hour, and the banned ones
+//   ash-relay-admin ban (--ip <ip> | --space <id>) [--note <text>]
+//   ash-relay-admin unban (--ip <ip> | --space <id>)
+//   ash-relay-admin purge <id>             wipe a space (its phone can claim it again)
+//
+// ADMIN_TOKEN comes from the environment or /opt/ash-relay/.dev.vars; ASH_RELAY_LOCAL overrides http://127.0.0.1:8787.
+import { readFileSync } from "node:fs";
+
+const base = process.env.ASH_RELAY_LOCAL ?? "http://127.0.0.1:8787";
+let token = process.env.ADMIN_TOKEN ?? "";
+const vars = process.env.ASH_RELAY_VARS ?? "/opt/ash-relay/.dev.vars";
+if (!token) try { token = /^ADMIN_TOKEN=["']?([^"'\n]*)/m.exec(readFileSync(vars, "utf8"))?.[1]?.trim() ?? ""; } catch {}
+if (!token) { console.error(`ADMIN_TOKEN is not set (environment or ${vars})`); process.exit(2); }
+
+const [cmd, ...rest] = process.argv.slice(2);
+const opt = (name) => { const i = rest.indexOf(`--${name}`); return i >= 0 ? rest[i + 1] : undefined; };
+async function call(method, path, body) {
+  const res = await fetch(base + path, { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) { console.error(`${res.status} ${JSON.stringify(data)}`); process.exit(1); }
+  return data;
+}
+const when = (ms) => ms ? new Date(ms).toISOString().replace("T", " ").slice(0, 16) : "-";
+const mb = (b) => `${(b / 1024 / 1024).toFixed(1)}MB`;
+
+switch (cmd) {
+  case "spaces": {
+    const { spaces } = await call("GET", "/admin/spaces");
+    console.log(`${spaces.length} spaces`);
+    for (const s of spaces) console.log(`${s.id}  devices ${s.devices}  seen ${when(s.last_seen)}  today ${mb(s.bytes_day)}  created ${when(s.created_at)} from ${s.creator_ip || "?"}${s.banned ? "  BANNED" : ""}`);
+    break;
+  }
+  case "space": {
+    const id = rest[0];
+    const [row, view] = [await call("GET", `/admin/space?id=${id}`), await call("GET", `/admin/space/devices?id=${id}`)];
+    console.log(`${id}${row.banned ? "  BANNED" : ""}  claimed ${when(view.claimed_at)}  seen ${when(view.last_seen)}  today ${mb(view.bytes_day)} of ${mb(view.budget)}`);
+    for (const d of view.devices) console.log(`  ${d.role.padEnd(6)} ${d.id}  ${d.name}${d.online ? "  online" : ""}${d.revoked ? "  revoked" : ""}  since ${when(d.created_at)}`);
+    break;
+  }
+  case "ips": {
+    const r = await call("GET", "/admin/ips");
+    console.log(`limits: ${JSON.stringify(r.limits)}`);
+    for (const h of r.last_hour) console.log(`  ${h.ip}  ${h.kind}  ${h.hits}`);
+    if (r.banned.length) console.log("banned:"); for (const b of r.banned) console.log(`  ${b.ip}  ${when(b.at)}  ${b.note}`);
+    break;
+  }
+  case "ban": case "unban":
+    await call("POST", `/admin/${cmd}`, { ip: opt("ip"), space: opt("space"), note: opt("note") });
+    console.log("ok");
+    break;
+  case "purge":
+    console.log(JSON.stringify(await call("POST", `/admin/space/purge?id=${rest[0]}`)));
+    break;
+  default:
+    console.log("usage: ash-relay-admin spaces | space <id> | ips | ban|unban (--ip <ip> | --space <id>) | purge <id>");
+}

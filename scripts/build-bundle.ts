@@ -27,7 +27,7 @@ export const WORKER_METADATA = {
   observability: { enabled: true },
 } as const;
 
-export const SELF_HOST_FILES = ["upgrade.sh", "workerd.capnp", "ash-relay.service", "healthcheck.sh", "ash-relay-health.service", "ash-relay-health.timer"] as const;
+export const SELF_HOST_FILES = ["upgrade.sh", "workerd.capnp", "ash-relay.service", "healthcheck.sh", "ash-relay-health.service", "ash-relay-health.timer", "ash-relay-admin"] as const;
 
 export async function buildBundle(outDir = join(root, "dist")): Promise<{ file: string; metadata: string; sha256: string; bytes: number }> {
   mkdirSync(outDir, { recursive: true });

@@ -37,7 +37,15 @@ import { DeviceTunnels } from "./device-tunnels";
 import { ensureSchema } from "./schema";
 import { pairPendingEntry, pairRequestFrame } from "./pairing";
 
-export const GATEWAY_VERSION = "0.7.2";
+export const GATEWAY_VERSION = "0.8.0";
+
+const DAY_MS = 24 * 3_600_000;
+/** A public space whose phone has not been seen for this long is wiped (its devices can pair again later). */
+const INACTIVE_MS = 30 * DAY_MS;
+/** What one public space may relay in a day, both directions together. */
+export const SPACE_BYTES_PER_DAY = 2 * 1024 ** 3;
+/** How often a public space tells the registry its counts. */
+const REPORT_MS = 10 * 60_000;
 
 interface Attachment {
   retired?: boolean;
@@ -157,9 +165,15 @@ export class GatewayHub extends DurableObject<Env> {
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const origin = request.headers.get("x-ash-origin") ?? url.origin;
+    const space = request.headers.get("x-ash-space");
+    const ip = request.headers.get("x-ash-ip") ?? "";
     try {
       const route = `${request.method} ${url.pathname}`;
       switch (route) {
+        case "GET /admin/space/devices":
+          return this.adminDevices();
+        case "POST /admin/space/purge":
+          return await this.purge("operator");
         case "GET /v1/health":
           return this.health();
         case "GET /v1/ws":
@@ -169,9 +183,9 @@ export class GatewayHub extends DurableObject<Env> {
       const body = await readJson(request);
       switch (url.pathname) {
         case "/v1/bootstrap/challenge":
-          return this.bootstrapChallenge();
+          return this.bootstrapChallenge(space);
         case "/v1/bootstrap/claim":
-          return await this.bootstrapClaim(origin, body);
+          return await this.bootstrapClaim(origin, body, space, ip);
         case "/v1/auth/challenge":
           return this.authChallenge(body);
         case "/v1/auth/session":
@@ -199,11 +213,12 @@ export class GatewayHub extends DurableObject<Env> {
       owner_id: owner?.id ?? null,
       owner_online: this.ownerSocket(owner) !== undefined,
       bootstrap_configured: Boolean(this.env.BOOTSTRAP_SECRET),
+      public: this.meta("space") !== null,
     });
   }
 
-  private bootstrapChallenge(): Response {
-    if (!this.env.BOOTSTRAP_SECRET) throw new ProtocolError("bootstrap_not_configured", "BOOTSTRAP_SECRET is not set on this deployment", 503);
+  private bootstrapChallenge(space: string | null): Response {
+    if (!space && !this.env.BOOTSTRAP_SECRET) throw new ProtocolError("bootstrap_not_configured", "BOOTSTRAP_SECRET is not set on this deployment", 503);
     if (this.owner()) throw new ProtocolError("already_claimed", "this gateway already has an owner", 409);
     return json(200, this.newChallenge("bootstrap", ""));
   }
@@ -212,21 +227,22 @@ export class GatewayHub extends DurableObject<Env> {
    * First claim: the Agent phone proves it knows BOOTSTRAP_SECRET (HMAC) and holds
    * the private key it registers (signature). Never first-come-first-served.
    */
-  private async bootstrapClaim(origin: string, body: Record<string, unknown>): Promise<Response> {
+  private async bootstrapClaim(origin: string, body: Record<string, unknown>, space: string | null, ip: string): Promise<Response> {
     const secret = this.env.BOOTSTRAP_SECRET;
-    if (!secret) throw new ProtocolError("bootstrap_not_configured", "BOOTSTRAP_SECRET is not set on this deployment", 503);
+    if (!space && !secret) throw new ProtocolError("bootstrap_not_configured", "BOOTSTRAP_SECRET is not set on this deployment", 503);
     const ownerKey = str(body, "owner_key");
     const nonce = str(body, "nonce");
-    const mac = str(body, "mac");
     const sig = str(body, "sig");
     const name = optName(body);
     const data = signCtx.bootstrapClaim(origin, nonce, ownerKey);
-    const macOk = timingSafeEqual(await hmacSha256(secret, data), mac);
+    // A public space needs no secret: its name is the owner's device id, so only the holder of that key can claim it.
+    const macOk = space ? true : timingSafeEqual(await hmacSha256(secret!, data), str(body, "mac"));
     const sigOk = macOk && (await verifySignature(ownerKey, sig, data));
     const ownerId = await deviceIdForKey(ownerKey);
 
     const fresh = this.consumeChallenge(nonce, "bootstrap", "");
     if (!fresh) throw new ProtocolError("challenge_invalid", "unknown, used or expired challenge", 401);
+    if (space && ownerId !== space) throw new ProtocolError("wrong_space", "a space is claimed only by the key it is named after", 403);
     if (!macOk) throw new ProtocolError("bad_mac", "bootstrap secret proof does not match", 401);
     if (!sigOk) throw new ProtocolError("bad_signature", "owner key signature does not verify", 401);
     if (this.owner()) throw new ProtocolError("already_claimed", "this gateway already has an owner", 409);
@@ -240,6 +256,12 @@ export class GatewayHub extends DurableObject<Env> {
       now,
     );
     this.setMeta("claimed_at", String(now));
+    if (space) {
+      this.setMeta("space", space);
+      this.setMeta("last_seen", String(now));
+      await this.registry()?.created(space, ip);
+      await this.ctx.storage.setAlarm(now + DAY_MS);
+    }
     return json(200, { owner_id: ownerId, fingerprint: await shortFingerprint(ownerKey) });
   }
 
@@ -356,7 +378,14 @@ export class GatewayHub extends DurableObject<Env> {
         owner_online: dev.role === "owner" || this.ownerSocket(owner) !== undefined,
       }),
     );
-    if (dev.role === "owner") this.broadcastPresence(true);
+    if (dev.role === "owner") {
+      this.broadcastPresence(true);
+      if (this.meta("space") !== null) {
+        this.setMeta("last_seen", String(Date.now()));
+        if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + DAY_MS);
+        this.report();
+      }
+    }
     // The phone keeps its member list live: tell it when one of its devices comes online.
     else if (owner) this.sendTo(owner.id, { t: "gw", op: "device.presence", device_id: dev.id, online: true });
     return new Response(null, {
@@ -376,6 +405,7 @@ export class GatewayHub extends DurableObject<Env> {
     const bigFrames = me.role === "owner" || this.canExpose(me.id);
     const limit = bigFrames ? LIMITS.maxTunnelFrameBytes : LIMITS.maxFrameBytes;
     if (message.length > limit) return this.reply(ws, { t: "gw", op: "error", code: "frame_too_large" });
+    if (!this.count(me, message.length)) return this.reply(ws, { t: "gw", op: "error", code: "quota_exceeded", message: "this space used its relay budget for today" });
     let frame: Record<string, unknown>;
     try {
       frame = JSON.parse(message);
@@ -590,6 +620,69 @@ export class GatewayHub extends DurableObject<Env> {
       }
     }
     throw new ProtocolError("unknown_op", `unknown control op ${String(op)}`);
+  }
+
+  // ------------------------------------------------------------------ public space: counts, quota, lifetime
+
+  private registry() {
+    const ns = this.env.REGISTRY;
+    return this.meta("space") !== null && ns ? ns.get(ns.idFromName("registry")) : null;
+  }
+
+  private today(now = Date.now()): string { return new Date(now).toISOString().slice(0, 10); }
+
+  /** Counts a relayed frame against the space's daily budget; false when the budget is spent. Single-owner: no budget. */
+  private count(me: Attachment, bytes: number): boolean {
+    const space = this.meta("space");
+    if (space === null) return true;
+    const now = Date.now(), day = this.today(now);
+    const used = this.meta("day") === day ? Number(this.meta("bytes_day") ?? "0") : 0;
+    if (used + bytes > SPACE_BYTES_PER_DAY) return false;
+    this.setMeta("day", day);
+    this.setMeta("bytes_day", String(used + bytes));
+    if (me.role === "owner") this.setMeta("last_seen", String(now));
+    if (now - Number(this.meta("last_report") ?? "0") >= REPORT_MS) this.report(now);
+    return true;
+  }
+
+  private report(now = Date.now()): void {
+    const space = this.meta("space"), registry = this.registry();
+    if (space === null || !registry) return;
+    this.setMeta("last_report", String(now));
+    const devices = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM devices WHERE revoked = 0").one().n;
+    const day = this.meta("day") ?? this.today(now);
+    void registry.report(space, { last_seen: Number(this.meta("last_seen") ?? "0"), devices, day, bytes_day: Number(this.meta("bytes_day") ?? "0") }).catch(() => {});
+  }
+
+  /** Once a day: a public space whose phone has been away too long is wiped. */
+  override async alarm(): Promise<void> {
+    if (this.meta("space") === null) return;
+    const now = Date.now();
+    if (now - Number(this.meta("last_seen") ?? this.meta("claimed_at") ?? "0") > INACTIVE_MS) { await this.purge("inactive"); return; }
+    this.report(now);
+    await this.ctx.storage.setAlarm(now + DAY_MS);
+  }
+
+  /** Wipes the space: every socket closed, every row gone, the registry told. */
+  private async purge(why: string): Promise<Response> {
+    const space = this.meta("space"), registry = this.registry();
+    for (const ws of this.ctx.getWebSockets()) ws.close(4010, `space removed (${why})`);
+    await this.ctx.storage.deleteAlarm();
+    await this.ctx.storage.deleteAll();
+    this.migrate();
+    if (space !== null && registry) await registry.removed(space);
+    return json(200, { removed: space, why });
+  }
+
+  /** The operator's view of one space: who is registered and online. No keys, no traffic. */
+  private adminDevices(): Response {
+    const online = new Set(this.ctx.getWebSockets().map((w) => (w.deserializeAttachment() as Attachment | null)?.id).filter(Boolean));
+    const rows = this.sql.exec<DeviceRow>("SELECT * FROM devices ORDER BY created_at").toArray();
+    return json(200, {
+      space: this.meta("space"), claimed_at: Number(this.meta("claimed_at") ?? "0"), last_seen: Number(this.meta("last_seen") ?? "0"),
+      day: this.meta("day"), bytes_day: Number(this.meta("bytes_day") ?? "0"), budget: SPACE_BYTES_PER_DAY,
+      devices: rows.map((d) => ({ id: d.id, role: d.role, name: d.name, revoked: Boolean(d.revoked), online: online.has(d.id), created_at: d.created_at })),
+    });
   }
 
   // ------------------------------------------------------------------ device tunnels

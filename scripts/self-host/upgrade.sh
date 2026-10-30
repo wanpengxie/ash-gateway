@@ -33,7 +33,7 @@ stage=$(mktemp -d "$root/releases/.stage-XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 chmod 755 "$stage"
 echo "downloading release v$version from $base"
-files="ash-gateway.mjs wrangler.jsonc upgrade.sh workerd.capnp ash-relay.service healthcheck.sh ash-relay-health.service ash-relay-health.timer"
+files="ash-gateway.mjs wrangler.jsonc upgrade.sh workerd.capnp ash-relay.service healthcheck.sh ash-relay-health.service ash-relay-health.timer ash-relay-admin"
 for f in SHA256SUMS $files; do
   curl --proto '=https' --tlsv1.2 -fsSL --retry 2 --connect-timeout 20 -o "$stage/$f" "$base/$f" || { echo "cannot download $f of v$version; nothing changed" >&2; exit 1; }
 done
@@ -46,7 +46,7 @@ done
 
 # The production config reads secrets from the original root .dev.vars, through systemd.
 # Keep the old deploy config as an artifact for Cloudflare, but never run its dev server.
-chmod 755 "$stage/upgrade.sh" "$stage/healthcheck.sh"
+chmod 755 "$stage/upgrade.sh" "$stage/healthcheck.sh" "$stage/ash-relay-admin"
 units=${ASH_RELAY_UNIT_DIR:-/etc/systemd/system}
 mkdir -p "$units"
 backup=$(mktemp -d "$root/.units-XXXXXX")
@@ -110,6 +110,7 @@ if systemctl daemon-reload && systemctl restart "$service" && healthy "$version"
   trap - EXIT
   rm -rf "$dir.old" "$backup"
   install -m 755 "$dir/upgrade.sh" "$root/bin/upgrade.sh" 2>/dev/null || { mkdir -p "$root/bin" && install -m 755 "$dir/upgrade.sh" "$root/bin/upgrade.sh"; }
+  install -m 755 "$dir/ash-relay-admin" /usr/local/bin/ash-relay-admin 2>/dev/null || true
   # Keep the three newest releases.
   ls -1t "$root/releases" | grep -E '^[0-9.]+$' | tail -n +4 | while read -r old; do [ "releases/$old" = "releases/$version" ] || rm -rf "$root/releases/$old"; done
   echo "relay $version is up"

@@ -1,3 +1,9 @@
 # /etc/default/ash-relay: read by ash-relay.service.
 # The address the phone and the computers reach this relay at (what https://<this> is). An IP is enough.
 ASH_RELAY_PUBLIC=203.0.113.7
+# Public relay: every owner phone claims its own space at https://<this>/s/<its id>; no secret is needed.
+# The operator's token for the local console (ash-relay-admin) goes in /opt/ash-relay/.dev.vars (0600):
+#   printf 'ADMIN_TOKEN=%s\n' "$(openssl rand -base64 32)" >> /opt/ash-relay/.dev.vars
+# nginx in front sets X-Real-IP; per-IP limits trust it.
+TRUST_PROXY=1
+# A single-owner space at /v1/ stays available while .dev.vars has BOOTSTRAP_SECRET; remove it for a public-only relay.

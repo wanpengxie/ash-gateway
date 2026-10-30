@@ -100,6 +100,21 @@ export class GatewayClient {
     });
   }
 
+  /** The address of a public relay's space for an owner: `<relay>/s/<owner id>`. Clients use it as their base URL. */
+  static spaceUrl(relayUrl: string, ownerId: string): string {
+    return `${relayUrl.replace(/\/$/, "")}/s/${ownerId}`;
+  }
+
+  /**
+   * Owner, on a public relay: claim the space named after this key. No secret: the space's name is the key's device
+   * id, so only this key can claim it. The client's base URL must be `spaceUrl(relay, key.id)`.
+   */
+  async claimSpace(name = "agent phone"): Promise<{ owner_id: string; fingerprint: string }> {
+    const { nonce } = await this.call<{ nonce: string }>("POST", "/v1/bootstrap/challenge", {});
+    const data = ctx.bootstrapClaim(this.origin, nonce, this.key.publicKey);
+    return this.call("POST", "/v1/bootstrap/claim", { owner_key: this.key.publicKey, nonce, sig: await this.key.sign(data), name });
+  }
+
   async authenticate(): Promise<Session> {
     const { nonce } = await this.call<{ nonce: string }>("POST", "/v1/auth/challenge", { device_id: this.key.id });
     return this.call("POST", "/v1/auth/session", {
